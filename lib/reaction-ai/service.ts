@@ -51,8 +51,11 @@ export async function executeReactionJob(params:{jobId?:string|null;sessionId:st
  if(!job) return {projectionEventId:0,aiPostId:null,mode:'off',sourceType:'none',isPaired:false,jobStatus:'pending'}
  const started=Date.now()
  try {
-  const config=await getReactionSessionConfig(job.session_id)
-  const {data:post,error}=await supabaseAdmin.from('posts').select('message,created_at').eq('id',job.human_post_id).eq('session_id',job.session_id).eq('room_id',job.room_id).eq('author_type','human').eq('is_deleted',false).single()
+  // These lookups are independent; both must pass before generating a reply.
+  const [config, {data:post,error}]=await Promise.all([
+    getReactionSessionConfig(job.session_id),
+    supabaseAdmin.from('posts').select('message,created_at').eq('id',job.human_post_id).eq('session_id',job.session_id).eq('room_id',job.room_id).eq('author_type','human').eq('is_deleted',false).single(),
+  ])
   if(error||!post) throw new Error('Job parent unavailable')
 
   // 120分期限および終了状態の事前判定（期限切れ時は実AI生成を完全にバイパス）
