@@ -8,7 +8,9 @@
     "start": "next start",
     "lint": "eslint",
     "overlay": "electron overlay/main.cjs",
-    "overlay:dist": "electron-builder --projectDir overlay --win portable"
+    "overlay:dist": "electron-builder --projectDir overlay --win portable nsis --x64",
+    "overlay:dist:portable": "electron-builder --projectDir overlay --win portable --x64",
+    "overlay:dist:installer": "electron-builder --projectDir overlay --win nsis --x64"
   },
   "dependencies": {
     "@google/genai": "^2.11.0",

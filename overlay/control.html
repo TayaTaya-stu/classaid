@@ -11,12 +11,18 @@
     <!-- ヘッダー -->
     <header class="app-header">
       <div class="header-titles">
-        <span class="app-badge">SupporTalk</span>
+        <span class="app-badge">SupporTalk 0.1.7</span>
         <h1 class="app-title">授業運営コントロール</h1>
       </div>
       <button id="btnOpenAdmin" class="btn-corner" type="button" title="ブラウザで管理者画面を開きます">管理者画面へ ↗</button>
     </header>
 
+    <section id="startupPanel" class="startup-panel" role="status" aria-live="polite">
+      <strong id="startupTitle">起動準備中…</strong>
+      <p id="startupMessage">操作画面と授業情報を確認しています。準備が終わるまでお待ちください。</p>
+      <button id="btnStartupRetry" type="button" hidden>操作画面を読み直す</button>
+    </section>
+    <script src="startup.js"></script>
     <details id="connectionSettings" class="advanced-details">
       <summary class="advanced-summary">初回の接続設定（実験者が設定）</summary>
       <div class="advanced-body">
@@ -28,7 +34,8 @@
         <p id="connectionMessage"></p>
       </div>
     </details>
-    <!-- 授業回選択・確認カード -->
+    <fieldset id="appOperations" disabled aria-label="授業の操作">
+    <!-- 管理者が指定した授業回の確認カード -->
     <section class="card session-card">
       <div class="card-header">
         <h2 class="card-title">授業回の確認</h2>
@@ -37,8 +44,9 @@
       </div>
 
       <div class="form-group">
-        <label for="sessionSelect" class="form-label">実施する授業回</label>
-        <select id="sessionSelect" class="select-primary"></select>
+        <span class="form-label">今回の授業回</span>
+        <div id="designatedSessionLabel" class="meta-value" role="status" aria-live="polite">確認中…</div>
+        <p style="font-size:12px;margin-bottom:0">管理者が指定した授業回です。</p>
       </div>
 
       <!-- 授業詳細情報グリッド -->
@@ -185,9 +193,19 @@
           <label for="screenUrl" class="form-label">投影画面URL（自動管理）</label>
           <input id="screenUrl" type="url" readonly class="input-readonly">
         </div>
+        <button id="btnApplyProjectionSettings" type="button" class="btn-retry">投影設定を保存・反映</button>
+        <p id="projectionSettingsStatus" role="status" aria-live="polite">開始前にも保存できます。授業中の変更は次のコメントから反映します。</p>
       </div>
     </details>
 
+    <section id="inlineQrPanel" class="inline-qr-panel" aria-labelledby="inlineQrHeading" hidden>
+      <h2 id="inlineQrHeading">学生入室QRコード</h2>
+      <p id="inlineQrStatus" role="status" aria-live="polite"></p>
+      <img id="inlineQrImage" width="240" height="240" alt="学生入室用QRコード" hidden>
+      <p id="inlineQrUrl" class="inline-qr-url"></p>
+      <button id="btnRetryInlineQr" type="button" class="btn-retry">QRコードを再読み込み</button>
+    </section>
+    </fieldset>
     <footer class="app-footer">
       <button id="btnQuitApp" class="btn-retry app-quit-button" type="button">アプリを完全終了</button>
       <p>×は画面を隠します。終了するときは上のボタンを押してください。</p>

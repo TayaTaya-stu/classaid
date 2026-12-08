@@ -3,13 +3,14 @@ const path = require('node:path')
 const fs = require('node:fs')
 const crypto = require('node:crypto')
 // Isolate SupporTalk from legacy apps without deleting their settings.
+const testBuild = typeof app.getAppPath === 'function' && require(path.join(app.getAppPath(), 'package.json')).supportalkTestBuild === true
 const previousUserData = app.getPath('userData')
-app.setName('SupporTalk')
-const supportalkUserData = path.join(app.getPath('appData'), 'SupporTalk')
+app.setName(testBuild ? 'SupporTalk Test' : 'SupporTalk')
+const supportalkUserData = path.join(app.getPath('appData'), testBuild ? 'SupporTalk-Test' : 'SupporTalk')
 fs.mkdirSync(supportalkUserData, { recursive: true })
 const previousConfig = path.join(previousUserData, 'overlay-config.json')
 const newConfig = path.join(supportalkUserData, 'overlay-config.json')
-if (!fs.existsSync(newConfig) && fs.existsSync(previousConfig)) fs.copyFileSync(previousConfig, newConfig)
+if (!testBuild && !fs.existsSync(newConfig) && fs.existsSync(previousConfig)) fs.copyFileSync(previousConfig, newConfig)
 app.setPath('userData', supportalkUserData)
 // Chromium caches/cookies have their own path; isolate them before ready as well.
 const supportalkSessionData = path.join(supportalkUserData, 'browser-session')
@@ -27,6 +28,7 @@ const sentEvents = new Map()
 let controlWindow = null
 let overlayWindow = null
 let qrWindow = null
+let projectionLayerTimer = null
 let tray = null
 let isQuitting = false
 let pollTimer = null
@@ -37,10 +39,116 @@ let sessionExpiresAt = null
 let sessionControlDeadline = null
 let sessionControlTimer = null
 let runtimePassword = ''
+let connectionRevision = 0
 let audioCheckController = null
 let audioRequestController = null
 let stateSyncTimer = null
 let stateSyncBusy = false
+
+// Log only window lifecycle codes/timings. No URLs, credentials, audio or posts.
+function windowLog(kind, event, detail = {}) {
+  try {
+    const logFile = path.join(supportalkUserData, 'window-health.log')
+    if (fs.existsSync(logFile) && fs.statSync(logFile).size > 256 * 1024) {
+      fs.renameSync(logFile, logFile + '.previous')
+    }
+    fs.appendFileSync(logFile, JSON.stringify({ at: new Date().toISOString(), kind, event, ...detail }) + '\n', { mode: 0o600 })
+  } catch { /* Diagnostic failures must not interrupt teaching. */ }
+}
+const windowWaiters = new Map()
+ipcMain.on('overlay:window-ready', (event, value) => {
+  const waiter = windowWaiters.get(event.sender)
+  if (!waiter || value?.kind !== waiter.kind || value?.id !== waiter.id) return
+  waiter.ready()
+})
+ipcMain.on('overlay:window-problem', (event, value) => {
+  const kind = event.sender === controlWindow?.webContents ? 'control' : event.sender === qrWindow?.webContents ? 'qr' : event.sender === overlayWindow?.webContents ? 'overlay' : null
+  if (!kind) return
+  const code = ['script', 'qr-image', 'qr-timeout'].includes(value) ? value : 'script'
+  windowLog(kind, 'renderer-problem', { code })
+  windowWaiters.get(event.sender)?.fail(new Error('画面の読み込みに失敗しました。再試行してください。'))
+})
+
+// HTML load completion is insufficient: wait until the actual page script is ready.
+function loadWindow(win, kind, file, options = {}) {
+  const contents = win.webContents
+  const id = crypto.randomUUID()
+  const startedAt = Date.now()
+  windowWaiters.get(contents)?.fail(new Error('画面を読み直しています。'))
+  return new Promise((resolve, reject) => {
+    let loaded = false, ready = false, settled = false, timer
+    const cleanup = () => {
+      clearTimeout(timer)
+      if (windowWaiters.get(contents)?.id === id) windowWaiters.delete(contents)
+      contents.removeListener('did-fail-load', failed)
+      contents.removeListener('render-process-gone', gone)
+      win.removeListener('closed', closed)
+    }
+    const fail = error => {
+      if (settled) return
+      settled = true; cleanup()
+      windowLog(kind, 'load-failed', { elapsedMs: Date.now() - startedAt })
+      reject(error)
+    }
+    const done = () => {
+      if (settled || !loaded || !ready) return
+      settled = true; cleanup()
+      windowLog(kind, 'ready', { elapsedMs: Date.now() - startedAt })
+      resolve()
+    }
+    const failed = (_event, code, _description, _url, isMainFrame) => {
+      if (isMainFrame === false) return
+      windowLog(kind, 'did-fail-load', { code })
+      fail(new Error('画面を読み込めませんでした。再試行してください。'))
+    }
+    const gone = () => fail(new Error('画面の処理が停止しました。再試行してください。'))
+    const closed = () => fail(new Error('画面を閉じました。'))
+    windowWaiters.set(contents, { kind, id, ready: () => { ready = true; done() }, fail })
+    contents.on('did-fail-load', failed)
+    contents.on('render-process-gone', gone)
+    win.on('closed', closed)
+    // A stalled local renderer must lead to recovery, never an endless white window.
+    timer = setTimeout(() => fail(new Error('画面の準備に時間がかかっています。再試行してください。')), 45000)
+    windowLog(kind, 'load-start')
+    try {
+      Promise.resolve(win.loadFile(path.join(__dirname, file), {
+        ...options, query: { ...options.query, healthId: id },
+      })).then(() => { loaded = true; done() }, fail)
+    } catch (error) { fail(error) }
+  })
+}
+
+let controlRecoveryOpen = false
+async function recoverControl(win) {
+  if (isQuitting || controlWindow !== win || win.isDestroyed() || controlRecoveryOpen) return
+  controlRecoveryOpen = true
+  try {
+    const result = await dialog.showMessageBox(win, {
+      type: 'warning', title: 'SupporTalk 画面の準備に失敗しました',
+      message: '操作画面を読み直してください。',
+      detail: 'サーバーの授業は終了しません。このPCの音声取得は読み直し後に再接続します。原因の記録は %APPDATA%\\SupporTalk\\window-health.log に保存しています。',
+      buttons: ['操作画面を読み直す', '閉じる'], defaultId: 0, cancelId: 1, noLink: true,
+    })
+    if (result.response === 0 && controlWindow === win && !isQuitting) {
+      win.destroy()
+      createControlWindow()
+    }
+  } finally { controlRecoveryOpen = false }
+}
+function watchWindow(win, kind) {
+  win.webContents.on('render-process-gone', (_event, details) => {
+    windowLog(kind, 'render-process-gone', { reason: details?.reason, exitCode: details?.exitCode })
+    if (kind === 'control') { stopAudioCapture(); void recoverControl(win) }
+    if (kind === 'qr') {
+      if (qrWindow === win) { qrWindow = null; sendControl('overlay:status', { windowKind: 'qr', message: 'QR画面が停止しました。QRコードを再表示してください。' }) }
+      if (!win.isDestroyed()) win.destroy()
+    }
+  })
+  win.on('unresponsive', () => {
+    windowLog(kind, 'unresponsive')
+    if (kind === 'control') void recoverControl(win)
+  })
+}
 
 function sendControl(channel,payload){
   if(controlWindow&&!controlWindow.isDestroyed?.())controlWindow.webContents.send(channel,payload)
@@ -163,12 +271,14 @@ const hasSingleInstanceLock = app.requestSingleInstanceLock()
 // A secondary process must not initialize Chromium windows or caches.
 if (!hasSingleInstanceLock) app.exit(0)
 
+if (!testBuild) {
 if (process.defaultApp) {
   if (process.argv.length >= 2) {
     app.setAsDefaultProtocolClient('supportalk', process.execPath, [path.resolve(process.argv[1])])
   }
 } else {
   app.setAsDefaultProtocolClient('supportalk')
+}
 }
 
 function findProtocolArg(argv) {
@@ -266,11 +376,45 @@ function chosenDisplay(displayId) {
   return screen.getAllDisplays().find((display) => String(display.id) === String(displayId)) || screen.getPrimaryDisplay()
 }
 
+// Display coordinates are DIP values; never multiply by scaleFactor.
+function syncProjectionGeometry(force = false) {
+  if (!activeConfig || !overlayWindow || overlayWindow.isDestroyed()) return
+  const displays = screen.getAllDisplays()
+  const display = displays.find(item => String(item.id) === String(activeConfig.displayId))
+    || (!activeConfig.displayId ? screen.getPrimaryDisplay() : null)
+  if (!display) return // disconnected target is handled separately, not silently moved
+  const bounds = display.bounds
+  const current = overlayWindow.getBounds?.()
+  if (force || !current || ['x','y','width','height'].some(key => current[key] !== bounds[key])) {
+    overlayWindow.setBounds(bounds)
+    windowLog('overlay', 'display-geometry-updated', { width: bounds.width, height: bounds.height })
+  }
+  if (overlayWindow.isMinimized?.()) overlayWindow.restore()
+  if (overlayWindow.isVisible?.() === false) overlayWindow.showInactive()
+}
+
+// One stacking owner: preserve the subtitle layer, then put a visible QR above it.
+// QR resizing must not lower it behind PowerPoint or the teacher's other windows.
+function raiseProjection() {
+  try {
+    if (overlayWindow && !overlayWindow.isDestroyed()) {
+      syncProjectionGeometry()
+      overlayWindow.setAlwaysOnTop(true, 'screen-saver')
+      overlayWindow.moveTop()
+    }
+    if (qrWindow && !qrWindow.isDestroyed() && qrWindow.isVisible?.() !== false) {
+      qrWindow.setAlwaysOnTop(true, 'screen-saver')
+      qrWindow.moveTop?.()
+    }
+  } catch { windowLog('overlay', 'raise-failed') }
+}
+
 function createControlWindow() {
   if (controlWindow && !controlWindow.isDestroyed()) {
     if (controlWindow.isMinimized()) controlWindow.restore()
     controlWindow.show()
     controlWindow.focus()
+    raiseProjection()
     return
   }
   controlWindow = new BrowserWindow({
@@ -278,7 +422,8 @@ function createControlWindow() {
     height: 740,
     minWidth: 500,
     minHeight: 660,
-    title: 'SupporTalk 教授用アプリ',
+    title: testBuild ? 'SupporTalk Test・本番用とは別の試験版' : 'SupporTalk 教授用アプリ・起動準備中',
+    backgroundColor: '#edf4fa',
     autoHideMenuBar: true,
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
@@ -287,7 +432,12 @@ function createControlWindow() {
       sandbox: true, backgroundThrottling: false,
     },
   })
-  controlWindow.loadFile(path.join(__dirname, 'control.html'))
+  controlWindow.on('focus', raiseProjection)
+  controlWindow.on('show', raiseProjection)
+  watchWindow(controlWindow, 'control')
+  void loadWindow(controlWindow, 'control', 'control.html')
+    .then(() => { if (!thisControl.isDestroyed()) thisControl.setTitle('SupporTalk 教授用アプリ') })
+    .catch(() => { void recoverControl(thisControl) })
   controlWindow.on('close', (event) => {
     if (!isQuitting) {
       event.preventDefault()
@@ -337,7 +487,11 @@ function createOverlayWindow(config) {
   overlayWindow.setAlwaysOnTop(true, 'screen-saver')
   overlayWindow.setIgnoreMouseEvents(true, { forward: true })
   const thisOverlay=overlayWindow
-  thisOverlay.once('ready-to-show', () => {if(!thisOverlay.isDestroyed())thisOverlay.showInactive()})
+  thisOverlay.once('ready-to-show', () => {
+    if (!thisOverlay.isDestroyed()) { thisOverlay.showInactive(); raiseProjection() }
+  })
+  if (projectionLayerTimer) clearInterval(projectionLayerTimer)
+  projectionLayerTimer = setInterval(raiseProjection, 1000)
   thisOverlay.on('closed', () => { if(overlayWindow===thisOverlay)overlayWindow=null })
   thisOverlay.webContents.on('render-process-gone',()=>{
     if(overlayWindow!==thisOverlay||!activeConfig)return
@@ -345,26 +499,102 @@ function createOverlayWindow(config) {
     sendControl('overlay:status',{running:false,message:'投影画面を復旧しています。'})
     setTimeout(()=>{if(activeConfig?.screenUrl===cfg.screenUrl)void startOverlay(cfg).catch(()=>sendControl('overlay:status',{running:false,message:'投影を再試行してください。'}))},1000)
   })
-  return overlayWindow.loadFile(path.join(__dirname, 'overlay.html'))
+  watchWindow(thisOverlay, 'overlay')
+  return loadWindow(thisOverlay, 'overlay', 'overlay.html')
 }
 
-async function showQrWindow(value) {
+let qrLoadPromise = null
+function showQrWindow(value) {
+  if (qrLoadPromise) return qrLoadPromise
+  const beganAt = Date.now()
+  windowLog('qr', 'request-start')
+  const task = loadQrWindow(value).then(result => {
+    windowLog('qr','request-ready',{elapsedMs:Date.now()-beganAt,visible:!!qrWindow?.isVisible?.()})
+    return result
+  }).catch(error => {
+    windowLog('qr', 'request-failed', { elapsedMs: Date.now() - beganAt, code: ['TimeoutError','AbortError'].includes(error?.name) ? error.name : 'request-error' })
+    throw error
+  })
+  qrLoadPromise = task
+  task.finally(() => { if (qrLoadPromise === task) qrLoadPromise = null }).catch(() => {})
+  return task
+}
+// Share only successfully validated entry images, keyed by the selected screen URL.
+// The fixed /join target survives class changes, but never share across servers/screens.
+const entryQrAssets = new Map()
+const entryQrFlights = new Map()
+function getEntryQrAsset(value, refresh = false) {
   const parsed = parseScreenUrl(value)
-  const response = await fetch(`${parsed.origin}/api/screen/${encodeURIComponent(parsed.screenSlug)}/posts`,{signal:AbortSignal.timeout(5000)})
-  const data = await response.json()
-  if (!response.ok || !data.entryPath) throw new Error(data.error || '学生入室URLを取得できませんでした。')
-  if (!data.isDesignatedSession) throw new Error('管理者画面でこの授業回を「今回使用する」に指定してください。')
-  if (!data.fixedEntryUrl) throw new Error('学生向けURLが未設定です。実験者がSTUDENT_BASE_URLを設定してください。')
-  const entryUrl = data.fixedEntryUrl
-  const qrUrl = `${parsed.origin}/api/screen/qr?target=${encodeURIComponent(entryUrl)}`
+  const key = parsed.origin
+  const screenUrl = `${parsed.origin}/screen/${parsed.screenSlug}`
+  if (refresh) entryQrAssets.delete(key)
+  const cached=entryQrAssets.get(key)
+  if (cached && Date.now()-cached.savedAt<300000) return Promise.resolve(cached.asset)
+  if (entryQrFlights.has(key)) return entryQrFlights.get(key)
+  const task = fetchEntryQrAsset(screenUrl).then(asset => {
+    entryQrAssets.set(key, {asset,savedAt:Date.now()})
+    while (entryQrAssets.size > 4) entryQrAssets.delete(entryQrAssets.keys().next().value)
+    return asset
+  })
+  entryQrFlights.set(key, task)
+  task.finally(() => { if (entryQrFlights.get(key) === task) entryQrFlights.delete(key) }).catch(() => {})
+  return task
+}
+
+function validateEntryUrl(value) {
+  if (typeof value !== 'string' || value.length > 500) throw new Error('学生入室URLを確認できませんでした。')
+  const url = new URL(value)
+  if (!['https:','http:'].includes(url.protocol) || url.username || url.password || url.pathname !== '/join' || url.search || url.hash) {
+    throw new Error('学生入室URLが正しくありません。')
+  }
+  return url.toString()
+}
+async function fetchEntryQrAsset(value) {
+  const parsed = parseScreenUrl(value)
+  // Fast path: one QR request, no session/history/DB lookup.
+  let qrResponse = await fetch(parsed.origin+'/api/screen/qr?fixed=1', { signal: AbortSignal.timeout(5000) })
+  let entryUrl
+  if ([400,404].includes(qrResponse.status)) {
+    // Backward compatibility during server rollout. The fixed QR can also be shown
+    // after a class ends: /join itself displays the waiting/ended state.
+    const response = await fetch(parsed.origin+'/api/screen/'+encodeURIComponent(parsed.screenSlug)+'/posts?entryOnly=1',{signal:AbortSignal.timeout(5000)})
+    const data = await response.json()
+    if (!response.ok || !data.fixedEntryUrl) throw new Error(data.error || '学生入室URLを取得できませんでした。')
+    entryUrl = validateEntryUrl(data.fixedEntryUrl)
+    qrResponse = await fetch(parsed.origin+'/api/screen/qr?target='+encodeURIComponent(entryUrl), { signal: AbortSignal.timeout(5000) })
+  } else if (qrResponse.ok) {
+    entryUrl = validateEntryUrl(qrResponse.headers.get('x-student-entry-url'))
+  }
+  if (!qrResponse.ok) throw new Error('QR画像を取得できませんでした。再試行してください。')
+  const qrBytes = Buffer.from(await qrResponse.arrayBuffer())
+  const qrMime = qrResponse.headers.get('content-type')?.split(';')[0].trim()
+  const validImage = qrMime === 'image/svg+xml' ? /<svg[\s>]/i.test(qrBytes.toString('utf8')) : qrMime === 'image/png' && qrBytes.subarray(0, 8).toString('hex') === '89504e470d0a1a0a'
+  if (!qrBytes.length || qrBytes.length > 512 * 1024 || !validImage) throw new Error('QR画像の形式を確認できませんでした。')
+  return { qrUrl:'data:'+qrMime+';base64,'+qrBytes.toString('base64'),entryUrl }
+}
+
+async function loadQrWindow(value) {
+  const { qrUrl, entryUrl } = await getEntryQrAsset(value)
 
   if (qrWindow && !qrWindow.isDestroyed()) {
-    await qrWindow.loadFile(path.join(__dirname, 'qr.html'), { query: { qrUrl, entryUrl } })
+    const existingQr = qrWindow
+    try {
+      if (existingQr.entryQrAsset !== qrUrl+entryUrl) {
+        await loadWindow(existingQr, 'qr', 'qr.html', { query: { qrUrl, entryUrl } })
+        existingQr.entryQrAsset=qrUrl+entryUrl
+      }
+    }
+    catch (error) { if (!existingQr.isDestroyed()) existingQr.destroy(); throw error }
     const display = chosenDisplay(readConfig().displayId)
-    qrWindow.setPosition(display.workArea.x + display.workArea.width - qrWindow.getBounds().width - 20, display.workArea.y + 20)
-    qrWindow.setAlwaysOnTop(true, 'screen-saver')
-    qrWindow.showInactive()
-    qrWindow.moveTop()
+    if (existingQr.isDestroyed()) throw new Error('QR画面を閉じました。再表示してください。')
+    existingQr.setPosition(display.workArea.x + display.workArea.width - existingQr.getBounds().width - 20, display.workArea.y + 20)
+    existingQr.setAlwaysOnTop(true, 'screen-saver')
+    if(existingQr.isMinimized?.())existingQr.restore()
+    existingQr.showInactive()
+    existingQr.moveTop?.()
+    windowLog('qr','shown',{reused:true,visible:!!existingQr.isVisible?.()})
+    notifyQrVisibility(true)
+    raiseProjection()
     return
   }
 
@@ -383,6 +613,8 @@ async function showQrWindow(value) {
     skipTaskbar: true,
     resizable: true,
     title: 'SupporTalk 学生入室QRコード',
+    show: false,
+    backgroundColor: '#edf4fa',
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
       nodeIntegration: false,
@@ -391,21 +623,32 @@ async function showQrWindow(value) {
     },
   })
   qrWindow.setAlwaysOnTop(true, 'screen-saver')
-  qrWindow.on('blur', () => {
-    setTimeout(() => {
-      if (qrWindow && !qrWindow.isDestroyed() && qrWindow.isVisible()) {
-        qrWindow.setAlwaysOnTop(true, 'screen-saver')
-        qrWindow.moveTop()
-      }
-    }, 0)
+  qrWindow.on('focus', raiseProjection)
+  qrWindow.on('resize', raiseProjection)
+  qrWindow.on('resized', () => {
+    raiseProjection()
+    if(qrWindow && !qrWindow.isDestroyed()) {
+      const size=qrWindow.getBounds()
+      windowLog('qr','resize-finished',{width:size.width,height:size.height,visible:!!qrWindow.isVisible?.()})
+    }
   })
-  await qrWindow.loadFile(path.join(__dirname, 'qr.html'), { query: { qrUrl, entryUrl } })
+  qrWindow.on('move', raiseProjection)
   const thisQr=qrWindow
-  qrWindow.on('closed', () => { if(qrWindow===thisQr)qrWindow=null })
+  thisQr.on('closed', () => { if(qrWindow===thisQr){qrWindow=null;notifyQrVisibility(false)} })
+  watchWindow(thisQr, 'qr')
+  try {
+    await loadWindow(thisQr, 'qr', 'qr.html', { query: { qrUrl, entryUrl } })
+    thisQr.entryQrAsset=qrUrl+entryUrl
+  }
+  catch (error) { if (!thisQr.isDestroyed()) thisQr.destroy(); throw error }
+  if (!thisQr.isDestroyed()) { thisQr.showInactive();thisQr.moveTop?.();windowLog('qr','shown',{reused:false,visible:!!thisQr.isVisible?.()});notifyQrVisibility(true);raiseProjection() }
 }
 
+function notifyQrVisibility(visible) {sendControl('overlay:status',{qrVisible:visible})}
 function hideQrWindow() {
   if (qrWindow && !qrWindow.isDestroyed()) qrWindow.hide()
+  windowLog('qr','hidden')
+  notifyQrVisibility(false)
 }
 
 async function reportOverlayStatus(screenUrl, status) {
@@ -426,6 +669,7 @@ async function reportOverlayStatus(screenUrl, status) {
   } catch {console.warn('投影状態ログを保存できませんでした。')}
 }
 
+let currentProjectionDisplay = 'simultaneous'
 let currentReactionAiMode = 'off'
 let currentReactionAiStatus = 'active'
 
@@ -451,7 +695,7 @@ async function pollPosts(throwOnError = false) {
     }
 
     const parsed = parseScreenUrl(activeConfig.screenUrl)
-    const suffix = lastCursor === null ? '' : `?afterCursor=${lastCursor}`
+    const suffix = `?presentation=trailing-v3${lastCursor===null?'':`&afterCursor=${lastCursor}`}`
     const requestController=new AbortController()
     pollRequestController=requestController
     const response = await fetch(`${parsed.origin}/api/screen/${encodeURIComponent(parsed.screenSlug)}/posts${suffix}`, {
@@ -502,6 +746,7 @@ async function pollPosts(throwOnError = false) {
     const posts = Array.isArray(data.posts) ? data.posts : []
     const nextCursor = data.cursor ?? posts.at(-1)?.id ?? 0
 
+    currentProjectionDisplay=['staggered','staggered_random'].includes(data.display)?data.display:'simultaneous'
     const valid=events.filter(ev=>Number.isSafeInteger(ev.cursor)&&ev.cursor>0)
     for(const ev of valid){
       if(!pendingDelivery.has(ev.cursor))pendingDelivery.set(ev.cursor,{event:ev,acked:false})
@@ -509,7 +754,7 @@ async function pollPosts(throwOnError = false) {
     }
     if(sentEvents.size>2000){for(const id of sentEvents.keys()){if(!pendingDelivery.has(id))sentEvents.delete(id);if(sentEvents.size<=1000)break}}
     if(valid.length){
-      overlayWindow.webContents.send('overlay:events',{events:valid,durationSeconds:activeConfig.durationSeconds,fontScale:activeConfig.fontScale})
+      overlayWindow.webContents.send('overlay:events',{events:valid,display:currentProjectionDisplay,durationSeconds:activeConfig.durationSeconds,fontScale:activeConfig.fontScale})
     }else if(!pendingDelivery.size&&Number.isSafeInteger(nextCursor)&&nextCursor>lastCursor){
       lastCursor=nextCursor
       saveConfig({...readConfig(),projectionCheckpoint:{screenUrl:activeConfig.screenUrl,cursor:lastCursor}})
@@ -528,6 +773,8 @@ async function pollPosts(throwOnError = false) {
 }
 
 function stopOverlay() {
+  if (projectionLayerTimer) clearInterval(projectionLayerTimer)
+  projectionLayerTimer = null
   pollRequestController?.abort();pollRequestController=null;polling=false
   pendingDelivery.clear()
   generation += 1
@@ -556,7 +803,7 @@ async function startOverlay(rawConfig) {
   const parsed = parseScreenUrl(rawConfig?.screenUrl || '')
   const config = {
     screenUrl: `${parsed.origin}/screen/${parsed.screenSlug}`,
-    displayId: String(rawConfig?.displayId || ''),
+    displayId: String(chosenDisplay(rawConfig?.displayId).id),
     durationSeconds: Math.min(30, Math.max(5, Number(rawConfig?.durationSeconds) || 12)),
     fontScale: Math.min(1.6, Math.max(0.7, Number(rawConfig?.fontScale) || 1)),
   }
@@ -585,7 +832,7 @@ async function startOverlay(rawConfig) {
   keepDeadline(sessionExpiresAt)
   await reportOverlayStatus(config.screenUrl, 'active')
 
-  pollTimer = setInterval(() => void pollPosts(), 1500)
+  pollTimer = setInterval(() => void pollPosts(), 1000)
 
   // 4. ローカル期限切れ判定タイマー（通信断・スリープ復帰時も120分期限で確実に自動停止）
   deadlineTimer = setInterval(() => {
@@ -617,6 +864,7 @@ ipcMain.handle('overlay:get-initial-state', async () => {
 })
 
 ipcMain.handle('overlay:detect-latest', async (_event, requestedSessionId) => {
+  const revision = connectionRevision
   const cfg = readConfig()
   const origin = cfg.serverOrigin || (cfg.screenUrl ? new URL(cfg.screenUrl).origin : null)
   const targets = origin ? [origin] : ['http://localhost:3000','http://localhost:3001']
@@ -637,6 +885,7 @@ ipcMain.handle('overlay:detect-latest', async (_event, requestedSessionId) => {
         if (json.screenUrl) {
           const slug=parseScreenUrl(json.screenUrl).screenSlug
           const screenUrl=`${baseUrl}/screen/${slug}`
+          if (revision !== connectionRevision) throw new Error('接続設定が更新されました。再確認してください。')
           saveConfig({ ...readConfig(), serverOrigin: baseUrl, screenUrl, activeSessionId: json.sessionId })
           const deadline = json.classStartedAt ? Date.parse(json.classStartedAt) + 120 * 60 * 1000 : NaN
           const runningClass = json.status === 'in_progress' && json.isCurrentTarget !== false && !json.autoExpiredAt && Number.isFinite(deadline) && Date.now() < deadline
@@ -724,6 +973,17 @@ ipcMain.handle('overlay:control-session', async (_event, action, sessionId) => {
 
 ipcMain.handle('overlay:stop-audio', () => { stopAudioCapture(); return { ok: true } })
 
+ipcMain.on('overlay:audio-diagnostic', (event, value) => {
+  if (!controlWindow || event.sender !== controlWindow.webContents) return
+  const allowed = ['capture-start', 'capture-stop', 'segment-silent', 'segment-queued', 'upload-start', 'upload-done', 'device-missing', 'permission-denied', 'capture-error']
+  if (!allowed.includes(value?.code)) return
+  const detail = {}
+  for (const key of ['serial', 'audibleSamples', 'totalSamples', 'maxRms', 'segments']) {
+    if (Number.isFinite(value[key]) && value[key] >= 0 && value[key] <= 100000) detail[key] = value[key]
+  }
+  windowLog('audio', value.code, detail)
+})
+
 ipcMain.handle('overlay:cancel-audio-check', (event) => {
   if (!controlWindow || event.sender !== controlWindow.webContents) throw new Error('Invalid audio sender')
   audioCheckController?.abort()
@@ -764,24 +1024,30 @@ ipcMain.handle('overlay:send-audio-segments', async (event, sessionId, segments)
   const form = new FormData()
   form.append('sessionId', sessionId)
   let total = 0
+  const segmentTimings = []
   for (const seg of segments) {
     if (typeof seg.base64 !== 'string' || seg.base64.length > 8 * 1024 * 1024 || !/^[A-Za-z0-9+/]*={0,2}$/.test(seg.base64) || !['audio/webm','audio/ogg','audio/mp4'].includes(seg.mimeType?.split(';')[0])) throw new Error('Invalid audio segment')
     const bytes = Buffer.from(seg.base64, 'base64')
     total += bytes.length
     if (!bytes.length || total > 15 * 1024 * 1024) throw new Error('音声データが大きすぎます。')
     form.append('audio', new Blob([bytes], { type: seg.mimeType }), 'recent-lecture.webm')
+    segmentTimings.push({ capturedFrom: seg.capturedFrom, capturedAt: seg.capturedAt })
   }
+  form.append('segmentTimings', JSON.stringify(segmentTimings))
   if (audioRequestController) return { ok: false, error: '音声処理中です。' }
   const controller = new AbortController()
   audioRequestController = controller
   try {
+    windowLog('audio', 'api-start', { segments: segments.length })
+    const beganAt = Date.now()
     const response = await fetch(`${origin}/api/teacher/lecture-context`, {
       method: 'POST', headers: { 'x-teacher-password': getTeacherPassword() }, body: form,
       signal: AbortSignal.any([controller.signal, AbortSignal.timeout(35000)]),
     })
     const data = await response.json().catch(() => ({}))
+    windowLog('audio', 'api-result', { status: response.status, elapsedMs: Date.now() - beganAt })
     return { ok: response.ok, status: response.status, ...data }
-  } catch { return { ok: false, error: '音声を送信できませんでした。投影と投稿受付は継続します。' } }
+  } catch { windowLog('audio', 'api-failed'); return { ok: false, error: '音声を送信できませんでした。投影と投稿受付は継続します。' } }
   finally { if (audioRequestController === controller) audioRequestController = null }
 })
 
@@ -797,8 +1063,10 @@ ipcMain.handle('overlay:configure-connection', async (_event, input) => {
     const errData = await res.json().catch(() => ({}))
     throw new Error(errData.error || '接続先・019のDB反映・授業回の準備を確認してください。')
   }
+  ++connectionRevision
   runtimePassword = pwd
   const cfg = { ...readConfig(), serverOrigin: origin }
+  if (cfg.screenUrl && new URL(cfg.screenUrl).origin !== origin) { delete cfg.screenUrl; delete cfg.activeSessionId; delete cfg.projectionCheckpoint }
   delete cfg.teacherPassword
   if (safeStorage.isEncryptionAvailable()) cfg.encryptedTeacherPassword = safeStorage.encryptString(pwd).toString('base64')
   saveConfig(cfg)
@@ -840,6 +1108,7 @@ ipcMain.handle('overlay:test', () => {
   overlayWindow.webContents.send('overlay:events', {
     events: [testEvent],
     posts: [],
+    display: currentProjectionDisplay,
     durationSeconds: activeConfig?.durationSeconds || 12,
     fontScale: activeConfig?.fontScale || 1,
   })
@@ -852,10 +1121,52 @@ ipcMain.handle('overlay:open-screen', async (_event, value) => {
   return { ok: true }
 })
 
+// Update appearance without restarting delivery, resetting ACKs or touching AI/class state.
+ipcMain.handle('overlay:update-settings', async (event, raw) => {
+  if (!controlWindow || event.sender !== controlWindow.webContents) throw new Error('Invalid control sender')
+  const durationSeconds = Number(raw?.durationSeconds)
+  const fontScale = Number(raw?.fontScale)
+  if (!Number.isFinite(durationSeconds) || durationSeconds < 5 || durationSeconds > 30 ||
+      !Number.isFinite(fontScale) || fontScale < .7 || fontScale > 1.6) {
+    throw new Error('秒数は5〜30、文字サイズは0.7〜1.6の範囲にしてください。')
+  }
+  const display = chosenDisplay(raw?.displayId)
+  const settings = { displayId: String(display.id), durationSeconds, fontScale }
+  // Apply native bounds before committing the new configuration.
+  if (overlayWindow && !overlayWindow.isDestroyed()) overlayWindow.setBounds(display.bounds)
+  if (qrWindow && !qrWindow.isDestroyed()) {
+    const area = display.workArea
+    qrWindow.setPosition(area.x + area.width - qrWindow.getBounds().width - 20, area.y + 20)
+  }
+  saveConfig({ ...readConfig(), ...settings })
+  if (activeConfig) activeConfig = { ...activeConfig, ...settings }
+  return { ...settings, running: Boolean(activeConfig) }
+})
+
+ipcMain.handle('overlay:get-entry-qr', async (event, value, refresh) => {
+  if (!controlWindow || event.sender !== controlWindow.webContents) throw new Error('Invalid control sender')
+  if (parseScreenUrl(value).origin !== appOrigin()) throw new Error('保存した接続先のQRのみ表示できます。')
+  return await getEntryQrAsset(value, refresh === true)
+})
+
 ipcMain.handle('overlay:show-qr', async (_event, value, displayId) => {
   if (displayId !== undefined) saveConfig({ ...readConfig(), displayId: String(displayId) })
   await showQrWindow(value)
   return { ok: true }
+})
+
+// Decide from the real native window, not a renderer boolean which may be stale
+// after hiding the QR from its own minus button or the tray menu.
+ipcMain.handle('overlay:toggle-qr', async (event, value, displayId) => {
+  if (!controlWindow || event.sender !== controlWindow.webContents) throw new Error('Invalid control sender')
+  if (parseScreenUrl(value).origin !== appOrigin()) throw new Error('保存した接続先のQRのみ表示できます。')
+  if (qrWindow && !qrWindow.isDestroyed() && qrWindow.isVisible() && !qrWindow.isMinimized?.()) {
+    hideQrWindow()
+    return {qrVisible:false}
+  }
+  if(displayId!==undefined)saveConfig({...readConfig(),displayId:String(displayId)})
+  await showQrWindow(value)
+  return {qrVisible:!!qrWindow?.isVisible?.()}
 })
 
 ipcMain.handle('overlay:hide-qr', () => {
@@ -908,6 +1219,11 @@ ipcMain.on('overlay:rendered', async (ipcEvent, data) => {
         phase: data.phase,
         renderedAt: data.renderedAt,
         dispatchedAt: sent.dispatchedAt,
+        presentation: ['staggered','staggered_random'].includes(data.presentation)?data.presentation:'simultaneous',
+        presentationRevision:'trailing-v3',
+        humanRenderedAt:data.humanRenderedAt,
+        parentReplayed:false,
+        parentOutside:false,
       }),
       signal: AbortSignal.timeout(5000),
     })
@@ -940,8 +1256,12 @@ app.whenReady().then(() => {
   session.defaultSession.setPermissionCheckHandler((contents, permission) =>
     permission === 'media' && contents === controlWindow?.webContents)
   powerMonitor?.on('resume',()=>{if(sessionControlDeadline&&Date.now()>=sessionControlDeadline){stopAudioCapture();stopOverlay();hideQrWindow();clearClassTimers()}else void syncClassState()})
-  const displaysChanged=()=>sendControl('overlay:displays',{displays:displayOptions()})
+  const displaysChanged=()=>{
+    try { syncProjectionGeometry(true); raiseProjection() } catch { windowLog('overlay','display-geometry-failed') }
+    sendControl('overlay:displays',{displays:displayOptions()})
+  }
   screen.on?.('display-added',displaysChanged)
+  screen.on?.('display-metrics-changed',displaysChanged)
   screen.on?.('display-removed',(_event,display)=>{
     if(activeConfig&&String(activeConfig.displayId)===String(display.id)){
       stopOverlay();hideQrWindow()
@@ -950,6 +1270,7 @@ app.whenReady().then(() => {
     displaysChanged()
   })
   try{if(readConfig().pendingStop){stateSyncTimer=setInterval(()=>void syncClassState(),5000);void syncClassState()}}catch{console.warn('保存された接続設定を確認してください。')}
+  windowLog('app', 'ready', { version: app.getVersion?.() || 'development' })
   registerControlShortcuts()
   createTray()
   createControlWindow()
@@ -963,6 +1284,10 @@ app.whenReady().then(() => {
   app.on('activate', () => createControlWindow())
 })
 
+app.on('child-process-gone', (_event, details) => {
+  if (details?.type === 'GPU') windowLog('app', 'gpu-process-gone', { reason: details.reason, exitCode: details.exitCode })
+})
+
 app.on('window-all-closed', () => {
   // 操作画面を閉じてもタスクトレイで投影を継続する。
 })
@@ -970,6 +1295,7 @@ app.on('window-all-closed', () => {
 app.on('before-quit', () => {
   isQuitting = true
   globalShortcut.unregisterAll()
+  if (projectionLayerTimer) clearInterval(projectionLayerTimer)
   if (pollTimer) clearInterval(pollTimer)
   if (deadlineTimer) clearInterval(deadlineTimer)
   if (sessionControlTimer) clearInterval(sessionControlTimer)

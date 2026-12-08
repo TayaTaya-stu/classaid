@@ -17,3 +17,7 @@ header,#entryUrl,#cameraHint,#resizeHint{flex:none}
 #qr{flex:none;width:var(--qr-size,200px);height:var(--qr-size,200px);max-width:100%;margin:auto;aspect-ratio:1}
 #cameraHint{font-size:11px;line-height:1.45;color:#526273;background:#f2f6fa;padding:7px;border-radius:7px}
 #resizeHint{font-size:10px;text-align:right;color:#64748b;-webkit-app-region:no-drag}
+
+#retryQr { width:auto; height:auto; padding:8px 12px; font-size:14px; }
+#retryQr[hidden], #qrStatus[hidden] { display:none; }
+#qrStatus { flex:none; font-size:12px; }

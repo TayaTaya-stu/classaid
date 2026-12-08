@@ -1,7 +1,7 @@
 {
   "name": "supportalk-overlay",
   "productName": "SupporTalk",
-  "version": "0.1.1",
+  "version": "0.1.9",
   "private": true,
   "main": "main.cjs",
   "devDependencies": {
@@ -18,8 +18,27 @@
     ],
     "asar": true,
     "win": {
-      "target": "portable",
-      "artifactName": "SupporTalk-${version}-portable.${ext}"
+      "target": [
+        "portable",
+        "nsis"
+      ]
+    },
+    "portable": {
+      "artifactName": "SupporTalk-${version}-portable.${ext}",
+      "splashImage": "build/portable-splash.bmp",
+      "requestExecutionLevel": "user"
+    },
+    "nsis": {
+      "artifactName": "SupporTalk-${version}-Setup.${ext}",
+      "oneClick": true,
+      "perMachine": false,
+      "allowElevation": false,
+      "runAfterFinish": false,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "deleteAppDataOnUninstall": false,
+      "shortcutName": "SupporTalk"
     }
-  }
+  },
+  "description": "SupporTalk classroom projection and audio application"
 }

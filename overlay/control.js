@@ -2,7 +2,6 @@ const $ = (id) => document.getElementById(id)
 const api = window.classroomOverlay
 
 // 状態管理
-let preparedSessions = []
 let currentSession = null
 let isClassRunning = false
 let isAiPaused = false
@@ -16,6 +15,83 @@ let projectionFailed = false
 let audioStarting = false
 let audioFailures = 0
 let actionBusy = false
+let startupReady = false
+let qrBusy = false
+let connectionFieldsInitialized = false
+let connectionDraftEdited = false
+let connectionSaving = false
+let connectionDraftVersion = 0
+let refreshAfterInit = false
+let inlineQrKey = ''
+let inlineQrGeneration = 0
+let inlineQrBusy = false
+let inlineQrRetryTimer = null
+let projectionSettingsEdited = false
+let projectionDraftVersion = 0
+
+for (const id of ['serverOrigin', 'teacherPassword']) {
+  $(id).addEventListener('input', () => {
+    connectionDraftEdited = true
+    ++connectionDraftVersion
+  })
+}
+
+async function updateInlineQr(session, retry = false, attempt = 0) {
+  if (!api.getEntryQr) return
+  const key = session?.isCurrentTarget === false ? '' : session?.screenUrl || ''
+  if (!retry && key === inlineQrKey) return
+  if (inlineQrRetryTimer) clearTimeout(inlineQrRetryTimer)
+  inlineQrRetryTimer = null
+  inlineQrKey = key
+  const generation = ++inlineQrGeneration
+  const image = $('inlineQrImage')
+  image.hidden = true
+  image.removeAttribute?.('src')
+  $('inlineQrUrl').textContent = ''
+  $('inlineQrPanel').hidden = !key
+  if (!key) return
+  inlineQrBusy = true
+  $('btnRetryInlineQr').disabled = true
+  $('inlineQrStatus').textContent = 'QRコードを読み込んでいます…'
+  const scheduleRetry = () => {
+    if (attempt >= 2 || generation !== inlineQrGeneration) return
+    $('inlineQrStatus').textContent = 'QRコードを再取得しています…（' + (attempt + 2) + '/3）'
+    inlineQrRetryTimer = setTimeout(() => {
+      inlineQrRetryTimer = null
+      if (generation === inlineQrGeneration) void updateInlineQr(session, true, attempt + 1)
+    }, 1200 * (attempt + 1))
+  }
+  try {
+    const asset = await api.getEntryQr(key, retry)
+    if (generation !== inlineQrGeneration) return
+    if (!asset?.qrUrl || !asset?.entryUrl) throw new Error('QR画像を確認できませんでした。')
+    image.onload = () => {
+      if (generation !== inlineQrGeneration) return
+      image.hidden = false
+      $('inlineQrStatus').textContent = 'このQRコードからも入室できます。'
+    }
+    image.onerror = () => {
+      if (generation !== inlineQrGeneration) return
+      image.hidden = true
+      $('inlineQrStatus').textContent = 'QR画像を表示できません。再読み込みしてください。'
+      scheduleRetry()
+    }
+    $('inlineQrUrl').textContent = asset.entryUrl
+    image.src = asset.qrUrl
+  } catch {
+    if (generation !== inlineQrGeneration) return
+    $('inlineQrStatus').textContent = 'QRコードを取得できません。通信を確認して再読み込みしてください。'
+    scheduleRetry()
+  } finally {
+    if (generation === inlineQrGeneration) {
+      inlineQrBusy = false
+      $('btnRetryInlineQr').disabled = false
+    }
+  }
+}
+$('btnRetryInlineQr').addEventListener('click', () => {
+  if (!inlineQrBusy && currentSession) void updateInlineQr(currentSession, true)
+})
 
 // 120分タイマー
 let countdownInterval = null
@@ -26,7 +102,7 @@ function getAiModeInfo(mode) {
     case 'empathy':
       return { label: 'AI返信あり (共感・受容的)', badgeClass: 'badge-blue', isOff: false }
     case 'lecture_bridge':
-      return { label: 'AI返信あり (講義接続・問いかけ)', badgeClass: 'badge-teal', isOff: false }
+      return { label: 'AI返信あり (授業接続)', badgeClass: 'badge-teal', isOff: false }
     case 'neutral':
       return { label: 'AI返信あり (標準・中立)', badgeClass: 'badge-cyan', isOff: false }
     case 'off':
@@ -58,6 +134,36 @@ function formConfig() {
     fontScale: Number($('fontScale').value) || 1,
   }
 }
+
+for (const id of ['displayId', 'durationSeconds', 'fontScale']) {
+  const edited = () => {
+    projectionSettingsEdited = true
+    ++projectionDraftVersion
+    $('projectionSettingsStatus').textContent = '変更は未保存です。「投影設定を保存・反映」を押してください。'
+  }
+  $(id).addEventListener('change', edited)
+  if (id === 'durationSeconds') $(id).addEventListener('input', edited)
+}
+$('btnApplyProjectionSettings').addEventListener('click', async () => {
+  const button = $('btnApplyProjectionSettings')
+  button.disabled = true
+  const version = projectionDraftVersion
+  try {
+    const result = await api.updateSettings(formConfig())
+    if (version !== projectionDraftVersion) {
+      $('projectionSettingsStatus').textContent = '先の設定は反映しました。追加の変更は未保存です。もう一度反映してください。'
+      return
+    }
+    projectionSettingsEdited = false
+    $('durationSeconds').value = result.durationSeconds
+    $('fontScale').value = String(result.fontScale)
+    $('projectionSettingsStatus').textContent = result.running
+      ? '反映しました。表示画面は移動済みです。秒数・文字サイズは次のコメントから適用します。'
+      : '保存しました。投影開始時に適用します。'
+  } catch (error) {
+    $('projectionSettingsStatus').textContent = '設定を反映できませんでした。' + (error.message || '')
+  } finally { button.disabled = false }
+})
 
 // ステータス表示の更新
 function updateStatusUI() {
@@ -156,6 +262,7 @@ function updateStatusUI() {
 // 授業詳細の描画
 function renderSessionDetails(session) {
   if (!session) return
+  $('designatedSessionLabel').textContent = `今回：第${session.sessionNumber}回`
 
   const aiInfo = getAiModeInfo(session.reactionAiMode || session.reactionMode)
   $('metaSchedule').textContent = formatDate(session.scheduledAt)
@@ -190,6 +297,7 @@ function renderSessionDetails(session) {
 
   // 投影URL
   $('screenUrl').value = session.screenUrl || ''
+  void updateInlineQr(session)
 
   // AI停止ボタンのテキスト更新（AIなし条件時は「音声のみ停止」）
   if (aiInfo.isOff) {
@@ -256,7 +364,7 @@ const audioCheck = new window.SupporTalkAudioCheck({
   },
 })
 $('btnAudioCheck').addEventListener('click', () => {
-  if (actionBusy || isClassRunning || isAudioActive || audioStarting || audioCheck.active) return
+  if (!startupReady || actionBusy || isClassRunning || isAudioActive || audioStarting || audioCheck.active) return
   $('audioCheckTranscript').textContent = ''; $('audioCheckTranscript').hidden = true; $('audioCheckTime').textContent = ''
   void audioCheck.start()
 })
@@ -266,6 +374,18 @@ window.addEventListener('beforeunload', () => audioCheck.stop())
 
 // Reuse Shared Wall's getUserMedia + independent 15-second MediaRecorder segments.
 const audioReference = new window.SupporTalkAudioReference({
+  onLevel: level => { $('audioCheckLevel').value = level },
+  onDiagnostic: value => api.audioDiagnostic?.(value),
+  onInput: input => {
+    if (input.kind === 'source') {
+      $('audioCheckStatus').textContent = `授業用マイク: ${input.deviceLabel}`
+    } else if (input.kind === 'silent') {
+      $('audioCheckStatus').textContent = '十分な入力を確認できない区間のため、文字起こしには送信していません。'
+      $('audioCheckTranscript').textContent = ''
+      $('audioCheckTranscript').hidden = true
+      $('audioCheckTime').textContent = `入力確認: ${new Date(input.capturedAt).toLocaleTimeString('ja-JP')} / ${input.deviceLabel}`
+    }
+  },
   send: (sessionId, segments) => api.sendAudioSegments(sessionId, segments),
   onState: (state, message) => {
     isAudioActive = state === 'recording'
@@ -281,7 +401,7 @@ const audioReference = new window.SupporTalkAudioReference({
     if (typeof result.transcript === 'string') {
       $('audioCheckTranscript').textContent = result.transcript || '（認識された発話はありません）'
       $('audioCheckTranscript').hidden = false
-      $('audioCheckTime').textContent = `授業音声の更新: ${new Date(result.checkedAt).toLocaleTimeString('ja-JP')} / ${result.modelUsed || ''}`
+      $('audioCheckTime').textContent = `録音: ${new Date(result.capturedFrom).toLocaleTimeString('ja-JP')}〜${new Date(result.capturedAt).toLocaleTimeString('ja-JP')} / 認識: ${new Date(result.checkedAt).toLocaleTimeString('ja-JP')} / ${result.modelUsed || ''} / 入力: ${result.deviceLabel || '既定のマイク'}`
       $('audioCheckStatus').textContent = '授業音声の文字起こしを更新しました。'
     }
     $('pillAudio').title = `文脈更新: ${new Date().toLocaleTimeString('ja-JP')} / ${result.modelUsed || ''}`
@@ -339,8 +459,8 @@ async function startClass() {
     isAiPaused=controlRes?.data?.reactionAiStatus==='stopped'
     isProjectionPaused=controlRes?.data?.projectionStatus==='paused'
 
-    // 授業開始後は別の授業回への切り替えを無効化
-    $('sessionSelect').disabled = true
+    // 管理者が指定した授業回を開始する
+    
     isClassRunning = true
     $('runningControls').style.display = 'block'
     $('btnStartClass').style.display = 'none'
@@ -367,7 +487,7 @@ async function startClass() {
     alert(`授業の開始に失敗しました: ${err.message}`)
     $('btnStartClass').disabled = false
     isClassRunning = false
-    $('sessionSelect').disabled = false
+    
     updateStatusUI()
   }
 }
@@ -403,7 +523,7 @@ async function endClass(isAutoExpire = false, remoteEnded = false) {
   $('btnStartClass').disabled = true
   $('btnStartClass').querySelector('.btn-start-title').textContent = isAutoExpire ? '授業終了（120分経過）' : '授業終了'
   $('btnStartClass').querySelector('.btn-start-subtitle').textContent = 'この授業回は完了しました'
-  $('sessionSelect').disabled = false
+  
 
   updateStatusUI()
   if(!serverConfirmed){$('statusText').textContent='このPCは停止しました。サーバーの授業終了を再確認しています。'}
@@ -475,20 +595,19 @@ async function toggleProjection() {
 
 // QRコード表示/非表示切り替え
 async function toggleQr() {
-  if (!currentSession) return
+  if (!startupReady || !currentSession || qrBusy) return
+  qrBusy = true
+  $('btnToggleQr').disabled = true
   try {
-    if (isQrVisible) {
-      await api.hideQr()
-      isQrVisible = false
-      $('qrBtnText').textContent = '学生入室QRコードを表示'
-    } else {
-      await api.showQr($('screenUrl').value.trim(), $('displayId').value)
-      isQrVisible = true
-      $('qrBtnText').textContent = '学生入室QRコードを隠す'
-    }
+    $('qrBtnText').textContent = 'QRコードを切り替えています…'
+    const result=await api.toggleQr($('screenUrl').value.trim(),$('displayId').value)
+    isQrVisible=result.qrVisible===true
+    $('qrBtnText').textContent=isQrVisible?'学生入室QRコードを隠す':'学生入室QRコードを表示'
   } catch (err) {
-    alert(`QRコードの表示切り替えに失敗しました: ${err.message}`)
-  }
+    isQrVisible = false
+    $('qrBtnText').textContent = '学生入室QRコードを再表示'
+    alert(`QRコードを表示できませんでした。再表示ボタンで再試行できます: ${err.message}`)
+  } finally { qrBusy = false; $('btnToggleQr').disabled = false }
 }
 
 function renderDisplays(displays,preferred){
@@ -502,22 +621,29 @@ let initialStateBusy = false
 async function init() {
   if (initialStateBusy || actionBusy) return
   initialStateBusy = true
+  const draftVersion = connectionDraftVersion
+  if (!startupReady) window.SupporTalkStartup?.waiting()
   try {
     const { config, displays, controlShortcut } = await api.getInitialState()
     $('shortcutNote').textContent = controlShortcut ? `操作画面を開く: ${controlShortcut.replace('CommandOrControl', 'Ctrl')}` : 'ショートカットを登録できませんでした。タスクトレイから操作画面を開いてください。'
 
-    $('serverOrigin').value = config.serverOrigin || 'http://localhost:3000'
+    if (!connectionFieldsInitialized && !connectionDraftEdited) {
+      $('serverOrigin').value = config.serverOrigin || 'http://localhost:3000'
+      connectionFieldsInitialized = true
+    }
+    if (draftVersion !== connectionDraftVersion) return
     // ディスプレイ選択の生成
-    renderDisplays(displays,config.displayId)
+    if (!projectionSettingsEdited) {
+      renderDisplays(displays,config.displayId)
+      $('durationSeconds').value = config.durationSeconds || 12
+      $('fontScale').value = String(config.fontScale || 1)
+    }
 
-    $('durationSeconds').value = config.durationSeconds || 12
-    $('fontScale').value = String(config.fontScale || 1)
-
-    if(config.pendingStop){$('statusText').textContent='前回の授業はこのPCでは停止済みです。サーバーへ終了確認を再試行しています。';$('btnStartClass').disabled=true;$('sessionSelect').disabled=true;return}
+    if(config.pendingStop){window.SupporTalkStartup?.failed('前回の授業終了を確認しています。通信を確認してください。');$('statusText').textContent='前回の授業はこのPCでは停止済みです。サーバーへ終了確認を再試行しています。';$('btnStartClass').disabled=true;return}
     // 最新または指定授業回の検出
     const latestRes = await api.detectLatest()
-    if (latestRes?.sessions && latestRes.sessions.length > 0) {
-      preparedSessions = latestRes.sessions
+    if (draftVersion !== connectionDraftVersion) return
+    if (latestRes?.sessionId && latestRes.isCurrentTarget === true) {
       const previousId = currentSession?.sessionId
       if (previousId !== latestRes.sessionId && isQrVisible) {
         await api.hideQr()
@@ -526,27 +652,13 @@ async function init() {
       }
       isClassRunning = false
       if (countdownInterval) { clearInterval(countdownInterval); countdownInterval = null }
-      $('sessionSelect').disabled = false
+      
       $('runningControls').style.display = 'none'
       $('btnStartClass').style.display = ''
       $('btnStartClass').disabled = false
       currentSession = latestRes
       isAiPaused = latestRes.reactionStatus === 'stopped'
       isProjectionPaused = latestRes.projectionStatus === 'paused'
-
-      // セレクトボックスの生成
-      $('sessionSelect').innerHTML = ''
-      preparedSessions.forEach((s) => {
-        const opt = document.createElement('option')
-        opt.value = s.sessionId
-        const aiInfo = getAiModeInfo(s.reactionAiMode)
-        const targetMarker = s.isCurrentTarget ? ' ★今回指定' : ''
-        opt.textContent = `第${s.sessionNumber}回 (${formatDate(s.scheduledAt)})${targetMarker} [${aiInfo.label.split(' ')[0]}]`
-        if (s.sessionId === latestRes.sessionId) {
-          opt.selected = true
-        }
-        $('sessionSelect').appendChild(opt)
-      })
 
       renderSessionDetails(latestRes)
 
@@ -556,40 +668,42 @@ async function init() {
         const now = Date.now()
         if (now - startedAtMs < 120 * 60 * 1000) {
           isClassRunning = true
-          $('sessionSelect').disabled = true
+          
           $('runningControls').style.display = 'block'
           $('btnStartClass').style.display = 'none'
           startCountdownTimer(latestRes.classStartedAt)
           // 投影再接続
-          void api.start(formConfig()).catch(() => { projectionFailed = true })
+          await api.start(formConfig()).then(() => {
+            projectionFailed = false
+            $('projectionErrorBanner').style.display = 'none'
+          }).catch(error => {
+            projectionFailed = true
+            $('projectionErrorMsg').textContent = error.message
+            $('projectionErrorBanner').style.display = 'flex'
+          })
           // 音声再接続
-          if (!isAiPaused) void startAudioReference()
+          if (!isAiPaused) await startAudioReference()
         }
       }
-    }
+    } else { throw new Error('今回の授業回を確認できません。接続設定と授業回の指定を確認してください。') }
 
+    startupReady = true
+    window.SupporTalkStartup?.ready()
     updateStatusUI()
   } catch (err) {
+    if (draftVersion !== connectionDraftVersion) return
+    if (!startupReady) window.SupporTalkStartup?.failed(err.message)
     console.error('Initialization error:', err)
     $('statusText').textContent = `初期化エラー: ${err.message}（接続設定を確認してください）`
     $('connectionSettings').open = true
-  } finally { initialStateBusy = false }
-}
-
-// 授業回切り替えイベント
-$('sessionSelect').addEventListener('change', async (e) => {
-  if (isClassRunning) return
-  const selectedId = e.target.value
-  try {
-    const details = await api.detectLatest(selectedId)
-    if (isQrVisible) { await api.hideQr(); isQrVisible = false; $('qrBtnText').textContent = '学生入室QRコードを表示' }
-    currentSession = details
-    renderSessionDetails(details)
-    updateStatusUI()
-  } catch (err) {
-    alert(`授業回情報の取得に失敗しました: ${err.message}`)
+  } finally {
+    initialStateBusy = false
+    if (refreshAfterInit && !connectionSaving && !connectionDraftEdited) {
+      refreshAfterInit = false
+      void init()
+    }
   }
-})
+}
 
 // イベントリスナーの登録
 $('btnQuitApp').addEventListener('click', async () => {
@@ -635,11 +749,23 @@ $('btnRetryProjection').addEventListener('click', async () => {
 })
 
 // 外部からのステータス通知（main.cjsからの通知）
-api.onStatus(({ running, message, classState }) => {
+api.onStatus(({ running, message, classState, windowKind, qrVisible }) => {
+  if(typeof qrVisible==='boolean'){
+    isQrVisible=qrVisible
+    $('qrBtnText').textContent=qrVisible?'学生入室QRコードを隠す':'学生入室QRコードを表示'
+    return
+  }
+  if (windowKind === 'qr') {
+    isQrVisible = false
+    $('qrBtnText').textContent = '学生入室QRコードを再表示'
+    return
+  }
   if(message==='授業終了を確認しました。'){void init();return}
   if(!running&&isClassRunning&&message==='停止中'){projectionFailed=true;updateStatusUI()}
   if(message==='接続中'){
+    projectionFailed = false
     $('projectionErrorBanner').style.display='none'
+    if (isClassRunning) updateStatusUI()
   }else if(message&&!classState&&!message.includes('120分')&&!['停止中','投影一時停止中（教授画面から再開可能）'].includes(message)){
     $('projectionErrorMsg').textContent=message
     $('projectionErrorBanner').style.display='flex'
@@ -657,7 +783,7 @@ api.onStatus(({ running, message, classState }) => {
 })
 
 async function runAction(action) {
-  if (actionBusy) return
+  if (!startupReady || actionBusy) return
   actionBusy = true
   const buttons = ['btnStartClass','btnToggleAi','btnToggleProjection','btnEndClass','btnRetryMic','btnRetryProjection']
   buttons.forEach(id => { $(id).disabled = true })
@@ -668,18 +794,36 @@ async function runAction(action) {
   }
 }
 $('btnSaveConnection').addEventListener('click', async () => {
+  if (connectionSaving) return
+  connectionSaving = true
+  const draftVersion = ++connectionDraftVersion
+  const input = { origin: $('serverOrigin').value.trim(), password: $('teacherPassword').value }
   $('connectionMessage').textContent = '接続を確認中…'
   $('btnSaveConnection').disabled = true
   try {
-    await api.configureConnection({ origin: $('serverOrigin').value.trim(), password: $('teacherPassword').value })
+    await api.configureConnection(input)
+    if (draftVersion !== connectionDraftVersion) {
+      $('connectionMessage').textContent = '接続を保存しました。入力中の変更はまだ保存されていません。'
+      return
+    }
+    connectionDraftEdited = false
+    connectionFieldsInitialized = true
     $('teacherPassword').value = ''
     $('connectionMessage').textContent = ''
     $('connectionSettings').open = false
-    await init()
+    refreshAfterInit = true
   } catch (err) { $('connectionMessage').textContent = err.message }
-  finally { $('btnSaveConnection').disabled = false }
+  finally {
+    connectionSaving = false
+    $('btnSaveConnection').disabled = false
+    if (refreshAfterInit && !initialStateBusy && !connectionDraftEdited) {
+      refreshAfterInit = false
+      void init()
+    }
+  }
 })
+api.windowReady?.('control')
 void init()
 // Refresh preparation state without interrupting an ongoing class.
-setInterval(() => { if (!isClassRunning && !actionBusy) void init() }, 5000)
-window.addEventListener('focus', () => { if (!isClassRunning && !actionBusy) void init() })
+setInterval(() => { if (!isClassRunning && !actionBusy && !connectionSaving && !connectionDraftEdited && !$('connectionSettings').open) void init() }, 5000)
+window.addEventListener('focus', () => { if (!isClassRunning && !actionBusy && !connectionSaving && !connectionDraftEdited && !$('connectionSettings').open) void init() })
