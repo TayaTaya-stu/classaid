@@ -77,7 +77,10 @@ export async function executeReactionJob(params:{jobId?:string|null;sessionId:st
   let text: string | null = null
   let source: 'mock' | 'generated' | 'fallback' | 'none' = 'none'
   let fallbackId: string | null = null
-  let contextData: Record<string, unknown> = { lecture_theme: config.lectureTheme }
+  let contextData: Record<string, unknown> = {
+    lecture_theme: config.lectureTheme,
+    queueWaitMs: Math.max(0, started - Date.parse(post.created_at)),
+  }
 
   if (paired) {
     if (config.isMockAi) {

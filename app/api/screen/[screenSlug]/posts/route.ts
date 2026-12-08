@@ -46,6 +46,14 @@ export async function GET(request: Request, context: RouteContext) {
     const expiresAt = session.class_started_at ? new Date(new Date(session.class_started_at).getTime() + 120 * 60 * 1000).toISOString() : null
     const reactionAiMode = session.reaction_ai_mode || 'off'
 
+    // QR lookup must not query posts, projection history or presentation settings.
+    if (new URL(request.url).searchParams.get('entryOnly') === '1') {
+      return NextResponse.json({
+        fixedEntryUrl, isDesignatedSession: isDesignatedSession && !isClosed,
+        entryPath: `/enter/${session.entry_slug}`,
+      }, { headers: { 'Cache-Control': 'no-store' } })
+    }
+
     if (isClosed) {
       return NextResponse.json({
         fixedEntryUrl, isDesignatedSession,
@@ -93,12 +101,17 @@ export async function GET(request: Request, context: RouteContext) {
     const raw=url.searchParams.get('afterCursor')
     if(raw!==null && (!/^\d+$/.test(raw)||!Number.isSafeInteger(Number(raw)))) return NextResponse.json({error:'Invalid cursor'},{status:400})
     const { getProjectionEvents }=await import('@/lib/reaction-ai/service')
-    const {events,nextCursor}=await getProjectionEvents({sessionId:session.id,roomId:rooms[0].id,afterCursor:raw===null?null:Number(raw)})
+    const displayPromise=url.searchParams.get('presentation')==='trailing-v3'
+      ? import('@/lib/projection-display').then(({readProjectionDisplay})=>readProjectionDisplay(session.id))
+      : Promise.resolve('simultaneous')
+    const [{events,nextCursor},display]=await Promise.all([
+      getProjectionEvents({sessionId:session.id,roomId:rooms[0].id,afterCursor:raw===null?null:Number(raw)}),
+      displayPromise,
+    ])
     // Only completed pairs are delivered. Older staggered clients also stop receiving previews.
     let presentation: Record<string, unknown> = {}
     if(url.searchParams.get('presentation')==='trailing-v3') {
-      const {readProjectionDisplay}=await import('@/lib/projection-display')
-      presentation={display:await readProjectionDisplay(session.id),presentationRevision:'trailing-v3'}
+      presentation={display,presentationRevision:'trailing-v3'}
     } else if(url.searchParams.get('presentation')==='staggered-v1'||url.searchParams.get('presentation')==='paired-v2') {
       presentation={display:'simultaneous',presentationRevision:'paired-v2'}
     }

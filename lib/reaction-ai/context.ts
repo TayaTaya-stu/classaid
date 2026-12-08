@@ -22,6 +22,10 @@ export interface LectureContext {
   pdfTopics: Array<{ page: number; text: string }>
   lastUpdated: number
   archiveCutoff?: string
+  lookupAt?: string
+  captureTimeLookup?: boolean
+  archiveSavedAt?: string[]
+  latestRecognitionLagMs?: number|null
   archiveRecordIds?: number[]
   spokenTerms?: Array<{term:string;firstSeenAt:string}>
   keywordQuality?: {version:string;acceptedKeywords:string[];excludedRecordIds:number[];usableRecordIds:number[];materialMatchedKeywords:string[]}
@@ -152,12 +156,16 @@ async function loadLectureContext(sessionId: string, version:number): Promise<Le
  * 教授画面から送られた音声認識テキストを受信し、
  * 直近約90秒の生テキストウィンドウと、授業全体を通して保持する時刻付き説明記録（timeline）を更新・DB永続化。
  */
-export async function appendSpeechText(sessionId: string, newText: string, hashes?: string[], archive?: {modelUsed:string|null;receivedAt:string}): Promise<LectureContext> {
+export async function appendSpeechText(sessionId: string, newText: string, hashes?: string[], archive?: {modelUsed:string|null;receivedAt:string;capturedFrom?:string;capturedAt?:string}): Promise<LectureContext> {
   const text = newText.trim()
   if (text.length>6000) throw new Error('Transcript too long')
   if (archive) {
     const base = await getLectureContext(sessionId)
-    const {data,error} = await supabaseAdmin.rpc('append_lecture_context_v2',{p_session_id:sessionId,p_text:text,p_keywords:speechKeywords(text,base.pdfTopics),p_hashes:hashes||[crypto.randomUUID()],p_model:archive.modelUsed,p_received_at:archive.receivedAt})
+    const common={p_session_id:sessionId,p_text:text,p_keywords:speechKeywords(text,base.pdfTopics),p_hashes:hashes||[crypto.randomUUID()],p_model:archive.modelUsed,p_received_at:archive.receivedAt}
+    // Old desktop clients remain compatible. New capture metadata requires migration 027.
+    const {data,error} = archive.capturedFrom && archive.capturedAt
+      ? await supabaseAdmin.rpc('append_lecture_context_v3',{...common,p_captured_from:archive.capturedFrom,p_captured_at:archive.capturedAt})
+      : await supabaseAdmin.rpc('append_lecture_context_v2',common)
     if(error || !data || !data.recordId) throw new Error('音声の全文記録を保存できませんでした。')
     invalidateContext(sessionId)
     return getLectureContext(sessionId)
@@ -220,7 +228,7 @@ function eligibleKeyword(word:string) { return word.length>=2 && !ADMIN_WORD.tes
 /** Select only source-supported terms. Keep ASR originals elsewhere; never rewrite the archive. */
 export function assessLectureSpeech(text:string,pages:LectureContext['pdfTopics']) {
   const vocabulary=pdfVocabulary(pages).filter(eligibleKeyword)
-  const retained:string[]=[],materialWords=new Set<string>(),technicalWords=new Set<string>()
+  const retained:string[]=[],novelWords=new Set<string>(),materialWords=new Set<string>(),technicalWords=new Set<string>()
   for(const original of text.split(/(?<=[。！？!?\n])/u)) {
     const sentence=original.replace(ADMIN_REFERENCE,' ').replace(/\s+/g,' ').trim()
     if(!sentence)continue
@@ -229,12 +237,17 @@ export function assessLectureSpeech(text:string,pages:LectureContext['pdfTopics'
     // Outside the materials, require a known technical term AND an explanatory relation.
     const technical=/(?:とは|仕組み|使|利用|処理|構造|学習|設計|技術|情報|関係|異な|認識|生成|データ|暗号|説明|変換|通信|実装|保存|操作|参加|工夫)/u.test(normalized)
       ? IT_TERMS.filter(word=>containsLectureTerm(normalized,word)) : []
-    if(!material.length&&!technical.length)continue
+    // An explanatory sentence may introduce a name/slang absent from our seed vocabulary.
+    // Keep it as uncertain speech, never turn a dictionary-only term into taught content.
+    const explanatory=/(?:とは|という(?:言葉|意味|呼び|名前)|と呼ば|を指す|意味する|俗語|固有名詞|について説明|(?:は|って).{0,60}(?:です|ます|意味|呼|言語|仕組み|ツール|サービス|ソフト|システム|こと))/u.test(sentence)
+    const novel=explanatory ? extractCandidateKeywords(sentence).filter(eligibleKeyword) : []
+    if(!material.length&&!technical.length&&!novel.length)continue
+    novel.forEach(word=>novelWords.add(word))
     material.forEach(word=>materialWords.add(word));technical.forEach(word=>technicalWords.add(word))
     retained.push(sentence)
   }
   const materialMatchedKeywords=[...materialWords]
-  return {text:retained.join(' '),keywords:[...new Set([...materialMatchedKeywords,...technicalWords])].slice(0,100),materialMatchedKeywords}
+  return {text:retained.join(' '),keywords:[...new Set([...materialMatchedKeywords,...technicalWords,...novelWords])].slice(0,100),materialMatchedKeywords}
 }
 
 export function curateLectureContext(context:LectureContext):LectureContext {
@@ -255,7 +268,7 @@ export function curateLectureContext(context:LectureContext):LectureContext {
   return {...context,timeline,recentSpeechWindow,activeSummary:recentSpeechWindow.at(-1)?.text||'',
     recentAcademicTopics:[...accepted].slice(0,30),historicalKeywords:[],
     spokenTerms:context.spokenTerms?.filter(item=>eligibleKeyword(item.term)),
-    keywordQuality:{version:'lecture-keywords-v1',acceptedKeywords:[...accepted].slice(0,100),excludedRecordIds:excluded,usableRecordIds:usable,materialMatchedKeywords:[...materialWords].slice(0,100)}}
+    keywordQuality:{version:'lecture-keywords-v2-open-vocabulary',acceptedKeywords:[...accepted].slice(0,100),excludedRecordIds:excluded,usableRecordIds:usable,materialMatchedKeywords:[...materialWords].slice(0,100)}}
 }
 
 /** Load bounded excerpts and neighbors; never read the complete archive per reply. */
@@ -263,21 +276,31 @@ export async function getLectureContextAt(sessionId: string, message: string, po
   const before = Date.parse(postedAt)
   if (!Number.isFinite(before)) throw new Error('Invalid post timestamp')
   const base = await getLectureContext(sessionId)
-  const queryTerms = speechKeywords(message,base.pdfTopics)
-  const {data,error} = await supabaseAdmin.rpc('find_lecture_evidence', {
-    p_session_id:sessionId,p_before:postedAt,p_query_terms:queryTerms,p_pdf_terms:pdfVocabulary(base.pdfTopics),
-  })
+  const queryTerms = [...new Set([...speechKeywords(message,base.pdfTopics),...extractCandidateKeywords(message)])].filter(eligibleKeyword).slice(0,100)
+  const lookupAt = new Date().toISOString()
+  const common={p_session_id:sessionId,p_before:postedAt,p_query_terms:queryTerms,p_pdf_terms:pdfVocabulary(base.pdfTopics)}
+  let lookup=await supabaseAdmin.rpc('find_lecture_evidence_v2',{...common,p_available_before:lookupAt})
+  let captureTimeLookup=true
+  // A staged rollout can still serve old archives without pretending capture timing exists.
+  if (lookup.error && ['PGRST202','42883'].includes(lookup.error.code)) {
+    lookup=await supabaseAdmin.rpc('find_lecture_evidence',common)
+    captureTimeLookup=false
+  }
+  const {data,error}=lookup
   if (error || !data || !Array.isArray(data.records) || !Array.isArray(data.spokenTerms)) throw new Error('Lecture archive unavailable')
-  type ArchiveRow = {id:number;saved_at:string;transcript_original:string;keywords:string[];keyword_contexts:Array<{keyword:string;excerpt:string;pdf_pages:number[]}>}
-  const rows = (data.records as ArchiveRow[]).filter(row=>Date.parse(row.saved_at)<=before)
+  type ArchiveRow = {id:number;saved_at:string;captured_at?:string;context_at?:string;transcript_original:string;keywords:string[];keyword_contexts:Array<{keyword:string;excerpt:string;pdf_pages:number[]}>}
+  const timeOf=(row:ArchiveRow)=>row.captured_at||row.saved_at
+  const rows = (data.records as ArchiveRow[]).filter(row=>Date.parse(timeOf(row))<=before && Date.parse(row.saved_at)<=Date.parse(lookupAt))
   const archiveStart = data.archiveStartedAt ? Date.parse(data.archiveStartedAt)-2000 : Infinity
   const legacy = base.timeline.filter(row=>Date.parse(row.timestamp)<=before && Date.parse(row.timestamp)<archiveStart).map(row=>({...row,origin:'legacy_excerpt' as const}))
-  const archive = rows.map(row=>({timestamp:row.saved_at,summary:row.transcript_original,keywords:row.keywords,recordId:row.id,origin:'archive' as const,keywordContexts:row.keyword_contexts}))
+  const archive = rows.map(row=>({timestamp:timeOf(row),summary:row.transcript_original,keywords:row.keywords,recordId:row.id,origin:'archive' as const,keywordContexts:row.keyword_contexts}))
   const timeline = [...legacy,...archive].sort((a,b)=>Date.parse(a.timestamp)-Date.parse(b.timestamp))
   const recent = timeline.filter(row=>before-Date.parse(row.timestamp)<=90000)
   return curateLectureContext({...base,timeline,recentSpeechWindow:recent.map(row=>({text:row.summary,timestamp:Date.parse(row.timestamp)})),
     activeSummary:recent.at(-1)?.summary||'',recentAcademicTopics:recent.at(-1)?.keywords||[],
-    historicalKeywords:[],spokenTerms:data.spokenTerms,archiveCutoff:postedAt,archiveRecordIds:rows.map(row=>row.id)})
+    historicalKeywords:[],spokenTerms:data.spokenTerms,archiveCutoff:postedAt,archiveRecordIds:rows.map(row=>row.id),
+    lookupAt,captureTimeLookup,archiveSavedAt:rows.map(row=>row.saved_at),
+    latestRecognitionLagMs:rows.at(-1)?.captured_at ? Math.max(0,Date.parse(rows.at(-1)!.saved_at)-Date.parse(rows.at(-1)!.captured_at!)) : null})
 }
 
 function normalizedTerm(text: string) { return text.replace(/\s+/g, '').toLowerCase() }
@@ -418,7 +441,10 @@ export function extractCandidateKeywords(text: string): string[] {
   const katakana = text.match(/[ァ-ヴー]{3,}/g) || []
   const alphabets = text.match(/[A-Za-z0-9_+#-]{2,}/g) || []
   const kanji = text.match(/[一-龯々]{2,}/g) || []
-  const candidates = [...new Set([...katakana, ...alphabets, ...kanji])]
+  const mixed = text.match(/[ァ-ヴー]{2,}[一-龯々]+[ァ-ヴー一-龯々]*/g)||[]
+  const quoted = [...text.matchAll(/[「『]([^」』]{2,30})[」』]/g)].map(match=>match[1])
+  const introduced = [...text.matchAll(/(?:^|[。！？\s])([ぁ-んァ-ヴー一-龯々A-Za-z0-9_+#-]{2,30}?)(?:とは|って)/gu)].map(match=>match[1])
+  const candidates = [...new Set([...katakana, ...alphabets, ...kanji,...mixed,...quoted,...introduced])]
 
   const ignore = new Set(['テスト', 'マイク', 'チェック', 'こんにちは', 'ありがとう', '画面', 'クリック', 'ブラウザ'])
   return candidates.filter((word) => !ignore.has(word) && !GENERIC_REFERENCE_WORDS.has(word) && word.length >= 2).slice(-15)
